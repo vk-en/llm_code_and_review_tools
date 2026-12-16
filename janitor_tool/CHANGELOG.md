@@ -1,0 +1,6 @@
+# janitor-tool changelog
+
+## 0.1.5 - 2026-12-16
+
+- First tagged release. LLM-agent-focused CLI tool for Lustre Gerrit Janitor test results
+- janitor: fetch expands a glob in FILENAME (b0ac30d71916)
