@@ -2281,7 +2281,6 @@ STUB_LENS_AGENT = """#!/bin/bash
 for last; do :; done
 # codex reads a "-" prompt from stdin, cursor one it was not given.
 case "$last" in -*) prompt=$(cat);; *) prompt=$last;; esac
-if [ -n "$STUB_ARGS_LOG" ]; then printf '%s\\n' "$@" -- >> "$STUB_ARGS_LOG"; fi
 case " $* " in *" resume "*|*" --resume "*) resumed=1;; esac
 usage() {
     echo '{"type":"turn.completed","usage":{"input_tokens":'$1',"output_tokens":'$2'}}'
@@ -2324,7 +2323,9 @@ class TestLreviewRunsTheLenses:
     are resumed; the others get them before the reviewer starts."""
 
     @pytest.fixture
-    def stub(self, tmp_path, monkeypatch):
+    def runs(self, tmp_path, monkeypatch):
+        from lreview import runner
+
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         for name in ("codex", "agent", "gemini"):
@@ -2333,9 +2334,18 @@ class TestLreviewRunsTheLenses:
             stub.chmod(0o755)
         monkeypatch.setenv("PATH",
                            f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-        args_log = tmp_path / "args.log"
-        monkeypatch.setenv("STUB_ARGS_LOG", str(args_log))
-        return args_log
+
+        # Concurrent stubs can interleave lines in a shared argument log.
+        # Save each command before launching the real subprocess.
+        commands = []
+        run_agent = runner._run_agent
+
+        def record(cmd, *args, **kwargs):
+            commands.append(cmd.copy())
+            return run_agent(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(runner, "_run_agent", record)
+        return commands
 
     def _run(self, repo, tmp_path, agent="codex", **kwargs):
         sha = _git(repo, "rev-parse", "HEAD")
@@ -2350,7 +2360,7 @@ class TestLreviewRunsTheLenses:
 
     @pytest.mark.parametrize("agent", ["codex", "cursor"])
     def test_reviewer_stops_for_the_lenses_and_is_resumed(
-            self, repo, tmp_path, stub, agent):
+            self, repo, tmp_path, runs, agent):
         result, wt = self._run(repo, tmp_path, agent=agent,
                                lens_effort="medium")
         assert result.status == STATUS_CLEAN, result.error
@@ -2361,14 +2371,13 @@ class TestLreviewRunsTheLenses:
             assert (wt / "review-context" / f"saw-list-{lens}").exists()
         # Before the lenses, five lenses, and the resumed reviewer.
         assert result.tokens == 550 + 5 * 110 + 1100
-        runs = _invocations(stub)
         assert len(runs) == 7
         resumed = runs[-1]
         if agent == "codex":
-            assert resumed[:3] == ["exec", "resume", "--json"]
+            assert resumed[:4] == ["codex", "exec", "resume", "--json"]
             assert resumed[-2:] == ["thread-9", RESUME_AFTER_LENSES]
-            assert all('model_reasoning_effort="medium"' in r
-                       for r in runs[1:6])
+            for cmd in runs[1:6]:
+                assert 'model_reasoning_effort="medium"' in cmd
         else:
             assert resumed[resumed.index("--resume") + 1] == "sess-9"
         logs = {p.name.split(".")[-2] for p in
@@ -2377,33 +2386,32 @@ class TestLreviewRunsTheLenses:
             "before-lenses"}
 
     def test_a_reviewer_that_does_not_stop_has_done_the_review(
-            self, repo, tmp_path, stub, monkeypatch):
+            self, repo, tmp_path, runs, monkeypatch):
         monkeypatch.setenv("STUB_NO_PAUSE", "1")
         result, wt = self._run(repo, tmp_path)
         assert result.status == STATUS_CLEAN, result.error
-        assert len(_invocations(stub)) == 1
+        assert len(runs) == 1
         assert result.log_path.is_file()
 
     def test_a_failed_lens_does_not_stop_the_review(self, repo, tmp_path,
-                                                    stub, monkeypatch):
+                                                    runs, monkeypatch):
         monkeypatch.setenv("STUB_FAIL_LENS", "data")
         result, wt = self._run(repo, tmp_path)
         assert result.status == STATUS_CLEAN, result.error
         assert "LENS-data.json" not in self._seen(wt)
         assert result.tokens == 550 + 4 * 110 + 1100
 
-    def test_other_agents_get_the_lenses_first(self, repo, tmp_path, stub):
+    def test_other_agents_get_the_lenses_first(self, repo, tmp_path, runs):
         result, wt = self._run(repo, tmp_path, agent="gemini")
         assert result.status == STATUS_FAILED or result.log_path
         assert set(self._seen(wt)) == {f"LENS-{lens}.json"
                                        for lens in LENS_NAMES}
         assert not list((wt / "review-context").glob("saw-list-*"))
-        runs = _invocations(stub)
         assert len(runs) == 6
 
-    def test_no_lenses_runs_the_reviewer_alone(self, repo, tmp_path, stub):
+    def test_no_lenses_runs_the_reviewer_alone(self, repo, tmp_path, runs):
         sha = _git(repo, "rev-parse", "HEAD")
         config = _config(repo, tmp_path, agent="codex")
         result = run_batch(config, [_change(902, sha)])[0]
         assert result.status == STATUS_CLEAN, result.error
-        assert len(_invocations(stub)) == 1
+        assert len(runs) == 1
